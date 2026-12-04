@@ -8,9 +8,25 @@
  * an upstream that validates the tool contract more strictly than the harness
  * does. Every tool declares parameters as a plain JSON Schema built only from
  * `type`, `properties` and `required`: no `enum`, no `additionalProperties`, no
- * array- or object-valued properties, no `output` block. A proxy that rejects
- * anything outside that subset answers 400 for the whole request, so the shape
- * is deliberately boring.
+ * array- or object-valued properties. A proxy that rejects anything outside
+ * that subset answers 400 for the whole request, so the shape is deliberately
+ * boring.
+ *
+ * The `output` block is required and is NOT part of that policy: the harness
+ * refuses to register a tool that does not declare `output { schema, render,
+ * presentationMeta? }`, and a plugin without it ends up with no usable tools
+ * at all. Declaring it cannot make the request stricter, because the harness
+ * keeps only `name`, `description` and `parameters` for the model wire
+ * (projectToolSchema) — `output` never leaves the host. It is used to validate
+ * the returned value and to render the tool card.
+ *
+ * Every `output.schema` is an OPEN object schema: the known `properties`, the
+ * always-present keys in `required`, and no `additionalProperties: false`.
+ * Several tools return different shapes depending on their input
+ * (obsidian_edit returns {path,changed} or {path,changed,characters};
+ * obsidian_frontmatter returns {path,key,value}, {path,key,value,changed} or
+ * {path,key,deleted}), and the harness validates the value against this
+ * schema — a closed schema would turn a working tool into a ToolOutputError.
  */
 
 import { copyFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
@@ -294,6 +310,23 @@ export function apply(ctx, config) {
     name: 'obsidian_info',
     description: 'Report the connected Obsidian vault: its absolute path, whether it exists, and how many Markdown notes it holds.',
     parameters: { type: 'object', properties: {} },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          vault: { type: 'string', description: 'Absolute path of the vault; empty when none is configured.' },
+          exists: { type: 'boolean', description: 'Whether the vault directory is present.' },
+          notes: { type: 'integer', description: 'Number of Markdown notes in the vault.' },
+        },
+        required: ['vault', 'exists', 'notes'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.exists
+          ? `Vault: ${value.vault}\nNotes: ${value.notes}`
+          : 'No vault is configured.',
+      }],
+    },
     async execute() {
       if (!root) return { vault: '', exists: false, notes: 0 }
       const ok = await exists(root)
@@ -310,6 +343,32 @@ export function apply(ctx, config) {
       properties: {
         directory: { type: 'string', description: 'Vault-relative folder; omit for the whole vault.' },
         limit: { type: 'integer', description: 'Maximum notes to return. Defaults to 200.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          notes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                path: { type: 'string' },
+                size: { type: 'integer' },
+                modified: { type: 'string' },
+              },
+            },
+          },
+          total: { type: 'integer', description: 'Notes in scope, before the limit.' },
+          truncated: { type: 'boolean', description: 'True when the limit cut the list short.' },
+        },
+        required: ['notes', 'total', 'truncated'],
+      },
+      render: (_args, value) => {
+        const lines = (value.notes ?? []).map((note) => `${note.path} (${note.size} bytes)`)
+        const header = `${value.notes?.length ?? 0} of ${value.total} notes${value.truncated ? ' (truncated)' : ''}`
+        return [{ type: 'text', text: [header, ...lines].join('\n') }]
       },
     },
     async execute(args) {
@@ -339,6 +398,23 @@ export function apply(ctx, config) {
       },
       required: ['path'],
     },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          characters: { type: 'integer', description: 'Length of the note in characters.' },
+          content: { type: 'string', description: 'The Markdown text; truncated for very large notes.' },
+        },
+        required: ['path', 'characters', 'content'],
+      },
+      // The note text is already in the tool result; the card only needs a
+      // summary, so a 400k-character note does not land twice in the transcript.
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Read ${value.path} (${value.characters} characters)`,
+      }],
+    },
     async execute(args) {
       const base = need()
       const { rel, abs } = notePath(base, args?.path)
@@ -362,6 +438,32 @@ export function apply(ctx, config) {
         limit: { type: 'integer', description: 'Maximum hits to return. Defaults to 50.' },
       },
       required: ['query'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          matches: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                path: { type: 'string' },
+                line: { type: 'integer' },
+                text: { type: 'string' },
+              },
+            },
+          },
+          total: { type: 'integer' },
+          truncated: { type: 'boolean' },
+        },
+        required: ['matches', 'total', 'truncated'],
+      },
+      render: (_args, value) => {
+        const lines = (value.matches ?? []).map((hit) => `${hit.path}:${hit.line}: ${hit.text}`)
+        const header = `${value.total} match${value.total === 1 ? '' : 'es'}${value.truncated ? ' (truncated)' : ''}`
+        return [{ type: 'text', text: [header, ...lines].join('\n') }]
+      },
     },
     async execute(args) {
       const base = need()
@@ -396,6 +498,21 @@ export function apply(ctx, config) {
         properties: { type: 'string', description: 'Extra frontmatter as a JSON object string, for example {"status":"draft"}.' },
       },
       required: ['path'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          characters: { type: 'integer' },
+          created: { type: 'boolean' },
+        },
+        required: ['path', 'characters', 'created'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Created ${value.path} (${value.characters} characters)`,
+      }],
     },
     async execute(args) {
       const base = need()
@@ -438,6 +555,21 @@ export function apply(ctx, config) {
       },
       required: ['path', 'content'],
     },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          created: { type: 'boolean', description: 'True when the note did not exist and was created.' },
+          characters: { type: 'integer', description: 'Length of the note after the append.' },
+        },
+        required: ['path', 'created', 'characters'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `${value.created ? 'Created' : 'Appended to'} ${value.path} (${value.characters} characters)`,
+      }],
+    },
     async execute(args) {
       const base = need()
       const { rel, abs } = notePath(base, args?.path)
@@ -474,6 +606,23 @@ export function apply(ctx, config) {
         content: { type: 'string', description: 'Replacement text for the line range.' },
       },
       required: ['path'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          changed: { type: 'boolean' },
+          characters: { type: 'integer', description: 'Present only when the note was changed.' },
+        },
+        required: ['path', 'changed'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.changed
+          ? `Edited ${value.path} (${value.characters} characters)`
+          : `No change to ${value.path}`,
+      }],
     },
     async execute(args) {
       const base = need()
@@ -526,6 +675,23 @@ export function apply(ctx, config) {
       },
       required: ['path'],
     },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          permanent: { type: 'boolean' },
+          trashedAs: { type: 'string', description: 'Trash-relative path; absent for a permanent delete.' },
+        },
+        required: ['path', 'permanent'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.permanent
+          ? `Permanently deleted ${value.path}`
+          : `Moved ${value.path} to ${value.trashedAs}`,
+      }],
+    },
     async execute(args) {
       const base = need()
       const { rel, abs } = notePath(base, args?.path)
@@ -554,6 +720,21 @@ export function apply(ctx, config) {
         to: { type: 'string', description: 'New vault-relative path; ".md" is added when missing.' },
       },
       required: ['from', 'to'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          from: { type: 'string' },
+          to: { type: 'string' },
+          rewrittenNotes: { type: 'integer', description: 'Notes whose wikilinks were rewritten.' },
+        },
+        required: ['from', 'to', 'rewrittenNotes'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Moved ${value.from} to ${value.to} (${value.rewrittenNotes} link${value.rewrittenNotes === 1 ? '' : 's'} rewritten)`,
+      }],
     },
     async execute(args) {
       const base = need()
@@ -597,6 +778,25 @@ export function apply(ctx, config) {
       },
       required: ['path', 'action', 'key'],
     },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          key: { type: 'string' },
+          value: { type: 'string', description: 'Current value; absent after a delete.' },
+          changed: { type: 'boolean', description: 'Present after a set.' },
+          deleted: { type: 'boolean', description: 'Present after a delete.' },
+        },
+        required: ['path', 'key'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.deleted === true
+          ? `Deleted ${value.key} from ${value.path}`
+          : `${value.key} of ${value.path} = ${value.value ?? ''}`,
+      }],
+    },
     async execute(args) {
       const base = need()
       const { rel, abs } = notePath(base, args?.path)
@@ -636,6 +836,29 @@ export function apply(ctx, config) {
         key: { type: 'string', description: 'Frontmatter key to test, for example "status".' },
         value: { type: 'string', description: 'Required value for that key.' },
         directory: { type: 'string', description: 'Vault-relative folder to search in.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          notes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                path: { type: 'string' },
+                title: { type: 'string' },
+              },
+            },
+          },
+          total: { type: 'integer' },
+        },
+        required: ['notes', 'total'],
+      },
+      render: (_args, value) => {
+        const lines = (value.notes ?? []).map((note) => note.path)
+        return [{ type: 'text', text: [`${value.total} notes`, ...lines].join('\n') }]
       },
     },
     async execute(args) {
@@ -681,6 +904,20 @@ export function apply(ctx, config) {
       },
       required: ['source'],
     },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Vault-relative path of the copied image.' },
+          snippet: { type: 'string', description: 'The Markdown embed snippet.' },
+        },
+        required: ['path', 'snippet'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Copied ${value.path}\n${value.snippet}`,
+      }],
+    },
     async execute(args) {
       const base = need()
       const source = String(args?.source ?? '')
@@ -720,6 +957,20 @@ export function apply(ctx, config) {
         steps: { type: 'string', description: 'JSON array of steps, for example [{"tool":"obsidian_new","arguments":{"path":"A"}}].' },
       },
       required: ['steps'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          completed: { type: 'integer', description: 'Number of steps that ran successfully.' },
+          steps: { type: 'array', items: { type: 'string' }, description: 'The tool names that ran, in order.' },
+        },
+        required: ['completed', 'steps'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `Completed ${value.completed} step${value.completed === 1 ? '' : 's'}: ${(value.steps ?? []).join(', ')}`,
+      }],
     },
     async execute(args) {
       let steps

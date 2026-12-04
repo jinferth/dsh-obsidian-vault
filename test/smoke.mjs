@@ -96,9 +96,16 @@ async function main() {
         }
       }
     })
-    await check('no output block is declared', () => {
+    await check('the output block is declared, and stays off the model wire', () => {
+      // The host (DSH 0.2.2-rc.5) refuses to register a tool without
+      // `output { schema, render, presentationMeta? }`, so it must be declared.
+      // It does NOT reach the model: the host's projectToolSchema keeps only
+      // name / description / parameters for the wire, which is why the narrow
+      // parameter subset above still holds.
       for (const [name, tool] of tools) {
-        assert.equal(tool.output, undefined, `${name}: output blocks are not sent`)
+        assert.ok(tool.output && typeof tool.output === 'object', `${name}: output block is required by the host`)
+        assert.equal(typeof tool.output.render, 'function', `${name}: output.render must be a function`)
+        assert.ok(tool.output.schema && typeof tool.output.schema === 'object', `${name}: output.schema missing`)
       }
     })
 
